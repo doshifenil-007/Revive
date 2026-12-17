@@ -1,0 +1,31 @@
+# Dependencies
+node_modules/
+
+# Build & TypeScript artifacts
+dist/
+build/
+*.tsbuildinfo
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Logs & test coverage
+*.log
+npm-debug.log*
+coverage/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Python (if any)
+.venv/
+__pycache__/
+*.pyc
+

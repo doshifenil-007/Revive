@@ -1,0 +1,9 @@
+services:
+  db:
+    image: postgres:16
+    container_name: revive-db
+    environment:
+      POSTGRES_PASSWORD: pw
+    ports:
+      - "5433:5432"
+
