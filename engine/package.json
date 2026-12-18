@@ -1,0 +1,19 @@
+{
+  "name": "revive-engine",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "migrate": "tsx src/migrate.ts",
+    "server": "tsx src/server.ts",
+    "worker": "tsx src/worker.ts",
+    "test": "tsx test/e2e.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": { "express": "^5.1.0", "pg": "^8.11.0" },
+  "devDependencies": {
+    "@types/express": "^5.0.0", "@types/node": "^20.0.0", "@types/pg": "^8.10.0",
+    "tsx": "^4.7.0", "typescript": "^5.4.0"
+  }
+}
+
