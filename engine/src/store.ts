@@ -5,7 +5,7 @@ export interface Run {
   run_id: string;
   workflow_name: string;
   input: unknown;
-  lease_token: string;
+  lease_token: number;
 }
 
 export interface Event {
@@ -22,38 +22,62 @@ export class LeaseLostError extends Error {
   }
 }
 
+// Create a workflow run and its WorkflowStarted history event atomically.
 export async function createRun(
   name: string,
   input: unknown,
   key: string | null
 ) {
-  const made = await pool.query(
-    `INSERT INTO engine.runs (workflow_name, input, idempotency_key)
-     VALUES ($1, $2::jsonb, $3)
-     ON CONFLICT (idempotency_key) DO NOTHING
-     RETURNING *`,
-    [name, JSON.stringify(input), key]
-  );
+  const c = await pool.connect();
 
-  if (made.rows[0]) {
-    return { run: made.rows[0], created: true };
+  try {
+    await c.query("BEGIN");
+
+    const made = await c.query(
+      `INSERT INTO engine.runs (workflow_name, input, idempotency_key)
+       VALUES ($1, $2::jsonb, $3)
+       ON CONFLICT (idempotency_key) DO NOTHING
+       RETURNING *`,
+      [name, JSON.stringify(input), key]
+    );
+
+    if (made.rows[0]) {
+      const run = made.rows[0];
+
+      await c.query(
+        `INSERT INTO engine.history_events
+         (run_id, seq, type, name, payload)
+         VALUES ($1, 1, 'WorkflowStarted', $2, $3::jsonb)`,
+        [run.run_id, name, JSON.stringify({ input })]
+      );
+
+      await c.query("COMMIT");
+
+      return { run, created: true };
+    }
+
+    await c.query("COMMIT");
+
+    if (key === null) {
+      throw new Error("Run creation failed unexpectedly");
+    }
+
+    const old = await pool.query(
+      "SELECT * FROM engine.runs WHERE idempotency_key = $1",
+      [key]
+    );
+
+    if (!old.rows[0]) {
+      throw new Error("Idempotent run could not be found");
+    }
+
+    return { run: old.rows[0], created: false };
+  } catch (e) {
+    await c.query("ROLLBACK");
+    throw e;
+  } finally {
+    c.release();
   }
-
-  // If no idempotency key was supplied, don't look up a NULL key.
-  if (key === null) {
-    throw new Error("Run creation failed unexpectedly");
-  }
-
-  const old = await pool.query(
-    "SELECT * FROM engine.runs WHERE idempotency_key = $1",
-    [key]
-  );
-
-  if (!old.rows[0]) {
-    throw new Error("Idempotent run could not be found");
-  }
-
-  return { run: old.rows[0], created: false };
 }
 
 // Permanently stop runs that have exhausted their attempt limit.
@@ -131,6 +155,7 @@ export async function heartbeat(run: Run, leaseMs: number) {
   }
 }
 
+// Load workflow history in sequence order.
 export async function history(runId: string): Promise<Event[]> {
   const { rows } = await pool.query(
     `SELECT seq, type, name, payload
