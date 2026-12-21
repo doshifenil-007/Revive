@@ -1,4 +1,3 @@
-
 import { pool } from "./db.js";
 
 export interface Run {
@@ -6,6 +5,7 @@ export interface Run {
   workflow_name: string;
   input: unknown;
   lease_token: number;
+  wake_at?: Date | string | null;
 }
 
 export interface Event {
@@ -98,8 +98,9 @@ export async function markExhaustedRunsDead() {
   return rowCount ?? 0;
 }
 
-// Claim queued work or recover a run whose worker lease expired.
-// Every new claim increments both the attempt count and fencing token.
+// Claim queued work whose wake-up time has arrived,
+// or recover a run whose worker lease expired.
+// Every new claim increments attempts and the fencing token.
 export async function claim(
   owner: string,
   names: string[],
@@ -114,14 +115,19 @@ export async function claim(
          lease_token = lease_token + 1,
          lease_expires_at = now() + $3 * interval '1 millisecond',
          attempts = attempts + 1,
-         last_attempt_at = now()
+         last_attempt_at = now(),
+         wake_at = NULL
      WHERE run_id = (
        SELECT run_id
        FROM engine.runs
        WHERE workflow_name = ANY($2)
          AND attempts < max_attempts
          AND (
-           status = 'queued'
+           (
+             status = 'queued'
+             AND waiting_signal IS NULL
+             AND (wake_at IS NULL OR wake_at <= now())
+           )
            OR (
              status = 'running'
              AND lease_expires_at < now()
@@ -152,6 +158,67 @@ export async function heartbeat(run: Run, leaseMs: number) {
 
   if (result.rowCount === 0) {
     throw new LeaseLostError("Cannot heartbeat: lease lost or expired");
+  }
+}
+
+// Persist a sleep timer and release the worker lease.
+// The run remains queued but cannot be claimed until wake_at.
+export async function scheduleSleep(
+  run: Run,
+  wakeAt: Date,
+  event: Event
+) {
+  const c = await pool.connect();
+
+  try {
+    await c.query("BEGIN");
+
+    const ok = await c.query(
+      `SELECT 1
+       FROM engine.runs
+       WHERE run_id = $1
+         AND lease_token = $2
+         AND status = 'running'
+         AND lease_expires_at > now()
+       FOR UPDATE`,
+      [run.run_id, run.lease_token]
+    );
+
+    if (ok.rowCount === 0) {
+      throw new LeaseLostError("Cannot schedule sleep: lease lost or expired");
+    }
+
+    await c.query(
+      `INSERT INTO engine.history_events
+       (run_id, seq, type, name, payload)
+       VALUES ($1, $2, $3, $4, $5::jsonb)`,
+      [
+        run.run_id,
+        event.seq,
+        event.type,
+        event.name,
+        JSON.stringify(event.payload ?? null)
+      ]
+    );
+
+    await c.query(
+      `UPDATE engine.runs
+       SET status = 'queued',
+           wake_at = $3,
+           lease_owner = NULL,
+           lease_expires_at = NULL
+       WHERE run_id = $1
+         AND lease_token = $2
+         AND status = 'running'`,
+      [run.run_id, run.lease_token, wakeAt]
+    );
+
+    await c.query("COMMIT");
+  } catch (e) {
+    await c.query("ROLLBACK");
+    throw e;
+  } finally {
+    c.release();
   }
 }
 
@@ -242,30 +309,105 @@ export async function append(
   }
 }
 
-// Retry a failed attempt if the retry budget remains.
-// Otherwise permanently mark the run as dead.
+// Retry a failed attempt using durable exponential backoff and jitter.
+// If the retry budget is exhausted, permanently mark the run as dead.
 export async function retry(run: Run, error: string) {
-  const result = await pool.query(
-    `UPDATE engine.runs
-     SET status = CASE
-           WHEN attempts < max_attempts THEN 'queued'
-           ELSE 'dead'
-         END,
-         error = $3::jsonb,
-         dead_at = CASE
-           WHEN attempts >= max_attempts THEN now()
-           ELSE NULL
-         END,
-         lease_owner = NULL,
-         lease_expires_at = NULL
-     WHERE run_id = $1
-       AND lease_token = $2
-       AND status = 'running'`,
-    [run.run_id, run.lease_token, JSON.stringify(error)]
-  );
+  const baseDelayMs = Number(process.env.RETRY_BASE_DELAY_MS ?? 1000);
+  const maxDelayMs = Number(process.env.RETRY_MAX_DELAY_MS ?? 30000);
+  const jitterRatio = Number(process.env.RETRY_JITTER_RATIO ?? 0.2);
 
-  if (result.rowCount === 0) {
-    throw new LeaseLostError("Cannot retry: lease lost");
+  const c = await pool.connect();
+
+  try {
+    await c.query("BEGIN");
+
+    // Lock and verify that this worker still owns a valid lease.
+    const current = await c.query(
+      `SELECT attempts, max_attempts
+       FROM engine.runs
+       WHERE run_id = $1
+         AND lease_token = $2
+         AND status = 'running'
+         AND lease_expires_at > now()
+       FOR UPDATE`,
+      [run.run_id, run.lease_token]
+    );
+
+    if (current.rowCount === 0) {
+      throw new LeaseLostError("Cannot retry: lease lost or expired");
+    }
+
+    const attempts = Number(current.rows[0].attempts);
+    const maxAttempts = Number(current.rows[0].max_attempts);
+
+    // No retry budget remains: mark the run dead.
+    if (attempts >= maxAttempts) {
+      await c.query(
+        `UPDATE engine.runs
+         SET status = 'dead',
+             error = $3::jsonb,
+             dead_at = COALESCE(dead_at, now()),
+             wake_at = NULL,
+             lease_owner = NULL,
+             lease_expires_at = NULL
+         WHERE run_id = $1
+           AND lease_token = $2
+           AND status = 'running'`,
+        [run.run_id, run.lease_token, JSON.stringify(error)]
+      );
+
+      await c.query("COMMIT");
+
+      console.error(
+        `[RETRY] Run ${run.run_id} exhausted attempts (${attempts}/${maxAttempts}); marked dead`
+      );
+
+      return;
+    }
+
+    // Exponential delay: 1s, 2s, 4s, 8s ... by default.
+    const exponent = Math.max(0, attempts - 1);
+    const exponentialDelay = baseDelayMs * Math.pow(2, exponent);
+    const cappedDelay = Math.min(exponentialDelay, maxDelayMs);
+
+    // Apply random jitter to prevent many workers retrying simultaneously.
+    const jitter = cappedDelay * jitterRatio;
+    const actualDelay = Math.max(
+      0,
+      cappedDelay + (Math.random() * 2 - 1) * jitter
+    );
+
+    const wakeAt = new Date(Date.now() + actualDelay);
+
+    await c.query(
+      `UPDATE engine.runs
+       SET status = 'queued',
+           error = $3::jsonb,
+           dead_at = NULL,
+           wake_at = $4,
+           lease_owner = NULL,
+           lease_expires_at = NULL
+       WHERE run_id = $1
+         AND lease_token = $2
+         AND status = 'running'`,
+      [
+        run.run_id,
+        run.lease_token,
+        JSON.stringify(error),
+        wakeAt
+      ]
+    );
+
+    await c.query("COMMIT");
+
+    console.log(
+      `[RETRY] Run ${run.run_id} retry ${attempts}/${maxAttempts} scheduled in ${Math.round(actualDelay)}ms`
+    );
+  } catch (e) {
+    await c.query("ROLLBACK");
+    throw e;
+  } finally {
+    c.release();
   }
 }
 
@@ -275,6 +417,7 @@ export async function pause(run: Run, error: string) {
     `UPDATE engine.runs
      SET status = 'paused',
          error = $3::jsonb,
+         wake_at = NULL,
          lease_owner = NULL,
          lease_expires_at = NULL
      WHERE run_id = $1
@@ -285,5 +428,133 @@ export async function pause(run: Run, error: string) {
 
   if (result.rowCount === 0) {
     throw new LeaseLostError("Cannot pause: lease lost");
+  }
+}
+
+export async function waitForSignal(
+  run: Run,
+  signalName: string,
+  event: Event
+) {
+  const c = await pool.connect();
+
+  try {
+    await c.query("BEGIN");
+
+    const ok = await c.query(
+      `SELECT 1
+       FROM engine.runs
+       WHERE run_id = $1
+         AND lease_token = $2
+         AND status = 'running'
+         AND lease_expires_at > now()
+       FOR UPDATE`,
+      [run.run_id, run.lease_token]
+    );
+
+    if (ok.rowCount === 0) {
+      throw new LeaseLostError("Cannot wait for signal: lease lost");
+    }
+
+    await c.query(
+      `INSERT INTO engine.history_events
+       (run_id, seq, type, name, payload)
+       VALUES ($1, $2, $3, $4, $5::jsonb)`,
+      [
+        run.run_id,
+        event.seq,
+        event.type,
+        event.name,
+        JSON.stringify(event.payload ?? null)
+      ]
+    );
+
+    await c.query(
+      `UPDATE engine.runs
+       SET status = 'queued',
+           waiting_signal = $3,
+           wake_at = NULL,
+           lease_owner = NULL,
+           lease_expires_at = NULL
+       WHERE run_id = $1
+         AND lease_token = $2
+         AND status = 'running'`,
+      [run.run_id, run.lease_token, signalName]
+    );
+
+    await c.query("COMMIT");
+  } catch (e) {
+    await c.query("ROLLBACK");
+    throw e;
+  } finally {
+    c.release();
+  }
+}
+
+export async function deliverSignal(
+  runId: string,
+  signalName: string,
+  payload: unknown
+) {
+  const c = await pool.connect();
+
+  try {
+    await c.query("BEGIN");
+
+    const run = await c.query(
+      `SELECT status, waiting_signal
+       FROM engine.runs
+       WHERE run_id = $1
+       FOR UPDATE`,
+      [runId]
+    );
+
+    if (run.rowCount === 0) {
+      throw new Error("Run not found");
+    }
+
+    if (
+      run.rows[0].status !== "queued" ||
+      run.rows[0].waiting_signal !== signalName
+    ) {
+      throw new Error("Run is not waiting for this signal");
+    }
+
+    await c.query(
+      `INSERT INTO engine.signals
+       (run_id, signal_name, payload)
+       VALUES ($1, $2, $3::jsonb)`,
+      [runId, signalName, JSON.stringify(payload ?? null)]
+    );
+
+    const { rows } = await c.query(
+      `SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq
+       FROM engine.history_events
+       WHERE run_id = $1`,
+      [runId]
+    );
+
+    await c.query(
+      `INSERT INTO engine.history_events
+       (run_id, seq, type, name, payload)
+       VALUES ($1, $2, 'SignalReceived', $3, $4::jsonb)`,
+      [runId, rows[0].next_seq, signalName, JSON.stringify({ payload })]
+    );
+
+    await c.query(
+      `UPDATE engine.runs
+       SET waiting_signal = NULL,
+           status = 'queued'
+       WHERE run_id = $1
+         AND waiting_signal = $2`,
+      [runId, signalName]
+    );
+
+    await c.query("COMMIT");
+  } catch (e) {
+    await c.query("ROLLBACK");
+    throw e;
+  } finally {
+    c.release();
   }
 }

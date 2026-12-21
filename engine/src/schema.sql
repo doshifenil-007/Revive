@@ -82,3 +82,29 @@ CREATE INDEX IF NOT EXISTS idx_engine_runs_expired_lease
 CREATE INDEX IF NOT EXISTS idx_engine_runs_queued
   ON engine.runs (created_at)
   WHERE status = 'queued';
+
+-- Phase 2: Durable sleep / timer support
+ALTER TABLE engine.runs
+ADD COLUMN IF NOT EXISTS wake_at TIMESTAMPTZ NULL;
+
+CREATE INDEX IF NOT EXISTS runs_wake_at_idx
+ON engine.runs (wake_at)
+WHERE status = 'queued';
+
+
+-- REVIVE Phase 2: Durable signals
+
+ALTER TABLE engine.runs
+ADD COLUMN IF NOT EXISTS waiting_signal TEXT NULL;
+
+CREATE TABLE IF NOT EXISTS engine.signals (
+  run_id UUID NOT NULL REFERENCES engine.runs(run_id),
+  signal_name TEXT NOT NULL,
+  payload JSONB,
+  received_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (run_id, signal_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_engine_runs_waiting_signal
+ON engine.runs (waiting_signal)
+WHERE waiting_signal IS NOT NULL;

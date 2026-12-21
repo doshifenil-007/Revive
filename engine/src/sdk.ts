@@ -1,5 +1,12 @@
 
-import { append, history, type Run, type Event } from "./store.js";
+import {
+  append,
+  history,
+  scheduleSleep,
+  waitForSignal,
+  type Run,
+  type Event,
+} from "./store.js";
 
 export class NonDeterminismError extends Error {
   constructor(message: string) {
@@ -14,17 +21,59 @@ export class PermanentError extends Error {
     this.name = "PermanentError";
   }
 }
+export class TransientError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "TransientError";
+  }
+}
+export class WorkflowSleeping extends Error {
+  constructor() {
+    super("Workflow is sleeping");
+    this.name = "WorkflowSleeping";
+  }
+}
 
-export interface WorkflowContext {
+export class WorkflowWaitingSignal extends Error {
+  constructor() {
+    super("Workflow is waiting for a signal");
+    this.name = "WorkflowWaitingSignal";
+  }
+}
+
+type SagaStep = {
+  name: string;
+  compensationKey: string;
+  result: unknown;
+  compensate: (
+    compensationKey: string,
+    result: unknown
+  ) => Promise<void>;
+};
+
+export type WorkflowContext = {
   run<T>(
     name: string,
     activity: (idempotencyKey: string) => Promise<T>
   ): Promise<T>;
-}
+
+  saga<T>(
+    name: string,
+    action: (idempotencyKey: string) => Promise<T>,
+    compensate: (
+      compensationKey: string,
+      result: T
+    ) => Promise<void>
+  ): Promise<T>;
+
+  sleep(name: string, durationMs: number): Promise<void>;
+
+  wait_for_signal<T = unknown>(name: string): Promise<T>;
+};
 
 export type Workflow = (
   ctx: WorkflowContext,
-  input: any
+  input: unknown
 ) => Promise<unknown>;
 
 export async function execute(
@@ -42,55 +91,189 @@ export async function execute(
     (event) => event.type === "ActivityCompleted"
   );
 
+  const timers = events.filter(
+    (event) => event.type === "TimerScheduled"
+  );
+
+  const receivedSignals = events.filter(
+    (event) => event.type === "SignalReceived"
+  );
+
+  const waitingSignals = events.filter(
+    (event) => event.type === "SignalWaiting"
+  );
+
+  const completedCompensations = new Set(
+    events
+      .filter(
+        (event) => event.type === "CompensationCompleted"
+      )
+      .map((event) => event.name)
+  );
+
+  const sagaSteps: SagaStep[] = [];
+
   let activityIndex = 0;
+  let timerIndex = 0;
 
   const ctx: WorkflowContext = {
     async run<T>(
       name: string,
       activity: (idempotencyKey: string) => Promise<T>
     ): Promise<T> {
-      const recorded = activities[activityIndex];
+      const existing = activities[activityIndex++];
 
-      // A previously completed activity must replay from history.
-      if (recorded) {
-        if (recorded.name !== name) {
+      if (existing) {
+        if (existing.name !== name) {
           throw new NonDeterminismError(
-            `history has ${recorded.name}, code has ${name}`
+            `Expected activity "${existing.name}" but got "${name}"`
           );
         }
 
-        activityIndex++;
-
-        console.log(
-          `[replay ] ${run.run_id} step ${activityIndex} ${name}`
-        );
-
-        return recorded.payload.result as T;
+        return existing.payload.result as T;
       }
 
-      // No saved result: execute this activity for real.
-      const currentIndex = activityIndex + 1;
-      const key = `${run.run_id}:${seq + 1}`;
+      const idempotencyKey = `${run.run_id}:${seq + 1}`;
 
-      console.log(
-        `[execute] ${run.run_id} step ${currentIndex} ${name}`
-      );
+      const result = await activity(idempotencyKey);
 
-      const result = await activity(key);
-
-      const event: Event = {
-        seq: ++seq,
+      await append(run, {
+        seq: seq + 1,
         type: "ActivityCompleted",
         name,
-        payload: { result }
-      };
+        payload: {
+          result,
+          idempotencyKey,
+        },
+      });
 
-      await append(run, event);
-
-      activityIndex++;
+      seq++;
 
       return result;
-    }
+    },
+
+    async saga<T>(
+      name: string,
+      action: (idempotencyKey: string) => Promise<T>,
+      compensate: (
+        compensationKey: string,
+        result: T
+      ) => Promise<void>
+    ): Promise<T> {
+      const result = await ctx.run(name, action);
+
+      const compensationKey =
+        `${run.run_id}:compensate:${name}`;
+
+      const existingStep = sagaSteps.find(
+        (step) => step.name === name
+      );
+
+      if (existingStep) {
+        throw new NonDeterminismError(
+          `Saga step "${name}" was registered more than once`
+        );
+      }
+
+      sagaSteps.push({
+        name,
+        compensationKey,
+        result,
+        compensate: compensate as (
+          compensationKey: string,
+          result: unknown
+        ) => Promise<void>,
+      });
+
+      return result;
+    },
+
+    async sleep(
+      name: string,
+      durationMs: number
+    ): Promise<void> {
+      if (durationMs < 0) {
+        throw new Error(
+          "Sleep duration cannot be negative"
+        );
+      }
+
+      const existing = timers[timerIndex++];
+
+      if (existing) {
+        if (
+          existing.name !== name ||
+          existing.payload.durationMs !== durationMs
+        ) {
+          throw new NonDeterminismError(
+            `Timer "${name}" changed during replay`
+          );
+        }
+
+        const wakeAt = new Date(
+          existing.payload.wakeAt
+        );
+
+        if (wakeAt.getTime() > Date.now()) {
+          throw new WorkflowSleeping();
+        }
+
+        return;
+      }
+
+      const wakeAt = new Date(
+        Date.now() + durationMs
+      );
+
+      await scheduleSleep(
+        run,
+        wakeAt,
+        {
+          seq: seq + 1,
+          type: "TimerScheduled",
+          name,
+          payload: {
+            durationMs,
+            wakeAt: wakeAt.toISOString(),
+          },
+        }
+      );
+
+      seq++;
+
+      throw new WorkflowSleeping();
+    },
+
+    async wait_for_signal<T = unknown>(
+      name: string
+    ): Promise<T> {
+      const received = receivedSignals.find(
+        (event) => event.name === name
+      );
+
+      if (received) {
+        return received.payload.value as T;
+      }
+
+      const alreadyWaiting = waitingSignals.find(
+        (event) => event.name === name
+      );
+
+      if (alreadyWaiting) {
+        throw new WorkflowWaitingSignal();
+      }
+
+      await waitForSignal(run, name, {
+        seq: seq + 1,
+        type: "SignalWaiting",
+        name,
+        payload: {},
+      });
+
+      seq++;
+
+      throw new WorkflowWaitingSignal();
+    },
   };
 
   try {
@@ -99,44 +282,110 @@ export async function execute(
     await append(
       run,
       {
-        seq: ++seq,
+        seq: seq + 1,
         type: "WorkflowCompleted",
-        name: null,
-        payload: { result }
+        name: run.workflow_name,
+        payload: {
+          result,
+        },
       },
       {
         status: "completed",
-        result
+        result,
       }
     );
 
-    console.log(`[completed] ${run.run_id}`);
+    seq++;
   } catch (error) {
-    if (error instanceof NonDeterminismError) {
+    if (
+      error instanceof NonDeterminismError ||
+      error instanceof WorkflowSleeping ||
+      error instanceof WorkflowWaitingSignal
+    ) {
       throw error;
     }
 
     if (error instanceof PermanentError) {
+      console.log(
+        `[REVIVE] Permanent failure in run ${run.run_id}: ${error.message}`
+      );
+
+      // Compensate completed saga steps in reverse order.
+      for (const step of [...sagaSteps].reverse()) {
+        if (completedCompensations.has(step.name)) {
+          console.log(
+            `[REVIVE] Skipping completed compensation: ${step.name}`
+          );
+
+          continue;
+        }
+
+        await append(run, {
+          seq: seq + 1,
+          type: "CompensationStarted",
+          name: step.name,
+          payload: {
+            compensationKey: step.compensationKey,
+          },
+        });
+
+        seq++;
+
+        console.log(
+          `[REVIVE] Compensating saga step: ${step.name}`
+        );
+
+        // A failure here leaves the run retryable.
+        // CompensationCompleted is not written unless
+        // the compensation callback succeeds.
+        await step.compensate(
+          step.compensationKey,
+          step.result
+        );
+
+        await append(run, {
+          seq: seq + 1,
+          type: "CompensationCompleted",
+          name: step.name,
+          payload: {
+            compensationKey: step.compensationKey,
+          },
+        });
+
+        seq++;
+
+        completedCompensations.add(step.name);
+
+        console.log(
+          `[REVIVE] Compensation completed: ${step.name}`
+        );
+      }
+
       await append(
         run,
         {
-          seq: ++seq,
+          seq: seq + 1,
           type: "WorkflowFailed",
-          name: null,
-          payload: { error: error.message }
+          name: run.workflow_name,
+          payload: {
+            error: error.message,
+            compensated: sagaSteps.map(
+              (step) => step.name
+            ),
+          },
         },
         {
           status: "failed",
-          error: error.message
+          error: error.message,
         }
       );
 
-      console.error(`[failed] ${run.run_id}: ${error.message}`);
+      seq++;
+
       return;
     }
 
-    // Temporary errors are passed back to the worker.
-    // The worker/store should decide retry or dead state.
+    // Unexpected errors remain retryable by the worker.
     throw error;
   }
 }
