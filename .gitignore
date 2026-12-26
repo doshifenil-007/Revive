@@ -1,31 +1,33 @@
-# Dependencies
-node_modules/
 
-# Build & TypeScript artifacts
-dist/
-build/
-*.tsbuildinfo
-
-# Environment & secrets
+# Environment and secrets
 .env
 .env.*
 !.env.example
 *.pem
 *.key
 
-# Logs & test coverage
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Node dependencies
+node_modules/
+
+# Build artifacts
+dist/
+build/
+*.tsbuildinfo
+
+# Logs and test coverage
 *.log
 npm-debug.log*
 coverage/
 
-# OS & editor files
+# OS and editor files
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
-
-# Python (if any)
-.venv/
-__pycache__/
-*.pyc
-
