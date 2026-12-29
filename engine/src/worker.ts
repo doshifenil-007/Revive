@@ -21,7 +21,14 @@ import {
 import { workflows } from "./workflows.js";
 
 const id = `worker-${process.pid}`;
+
 const leaseMs = Number(process.env.LEASE_MS ?? 30000);
+
+if (!Number.isFinite(leaseMs) || leaseMs < 3000) {
+  throw new Error("LEASE_MS must be a valid number >= 3000");
+}
+
+const pollMs = 500;
 
 console.log(`${id} started`);
 
@@ -34,24 +41,40 @@ for (;;) {
     );
 
     if (!run) {
-      await sleep(500);
+      await sleep(pollMs);
       continue;
     }
 
     console.log(`${id}: claimed run ${run.run_id}`);
 
     let leaseLost = false;
+    let heartbeatInProgress = false;
 
-    const beat = setInterval(() => {
-      heartbeat(run, leaseMs).catch((e) => {
+    const heartbeatInterval = Math.max(
+      1000,
+      Math.floor(leaseMs / 3)
+    );
+
+    const beat = setInterval(async () => {
+      if (heartbeatInProgress || leaseLost) {
+        return;
+      }
+
+      heartbeatInProgress = true;
+
+      try {
+        await heartbeat(run, leaseMs);
+      } catch (error) {
         leaseLost = true;
 
         console.error(
           `${id}: heartbeat failed for ${run.run_id}:`,
-          e instanceof Error ? e.message : e
+          error instanceof Error ? error.message : error
         );
-      });
-    }, Math.max(1000, Math.floor(leaseMs / 3)));
+      } finally {
+        heartbeatInProgress = false;
+      }
+    }, heartbeatInterval);
 
     try {
       await execute(
@@ -59,52 +82,62 @@ for (;;) {
         workflows[run.workflow_name]
       );
 
-      console.log(`${id}: run ${run.run_id} executed`);
-    } catch (e) {
+      if (leaseLost) {
+        console.error(
+          `${id}: execution returned for ${run.run_id}, ` +
+          "but lease was lost; no further run updates will be attempted"
+        );
+      } else {
+        console.log(
+          `${id}: run ${run.run_id} executed`
+        );
+      }
+    } catch (error) {
       if (
-        e instanceof WorkflowSleeping ||
-        e instanceof WorkflowWaitingSignal
+        error instanceof WorkflowSleeping ||
+        error instanceof WorkflowWaitingSignal
       ) {
         console.log(
-          `${id}: ${run.run_id} suspended durably; waiting for timer or signal`
+          `${id}: ${run.run_id} suspended durably; ` +
+          "waiting for timer or signal"
         );
-      } else if (e instanceof NonDeterminismError) {
-        await pause(run, e.message);
+      } else if (error instanceof NonDeterminismError) {
+        if (leaseLost) {
+          console.error(
+            `${id}: cannot pause ${run.run_id}; lease lost`
+          );
+        } else {
+          try {
+            await pause(run, error.message);
 
-        console.error(
-          `${id}: ${e.message}; run paused due to non-determinism`
-        );
-      } else if (e instanceof LeaseLostError || leaseLost) {
+            console.error(
+              `${id}: ${error.message}; run paused due to non-determinism`
+            );
+          } catch (pauseError) {
+            console.error(
+              `${id}: failed to pause ${run.run_id}:`,
+              pauseError instanceof Error
+                ? pauseError.message
+                : pauseError
+            );
+          }
+        }
+      } else if (
+        error instanceof LeaseLostError ||
+        leaseLost
+      ) {
         console.error(
           `${id}: abandoned run ${run.run_id}; lease lost`
         );
-      } else if (e instanceof PermanentError) {
+      } else if (error instanceof PermanentError) {
         console.error(
-          `${id}: permanent failure: ${e.message}`
+          `${id}: permanent failure in ${run.run_id}: ${error.message}`
         );
-      } else if (
-        e instanceof TransientError ||
-        e instanceof Error
-      ) {
-        const message = e.message;
-
-        try {
-          await retry(run, message);
-
-          console.error(
-            `${id}: run ${run.run_id} queued for retry: ${message}`
-          );
-        } catch (retryError) {
-          if (retryError instanceof LeaseLostError) {
-            console.error(
-              `${id}: cannot retry ${run.run_id}; lease lost`
-            );
-          } else {
-            throw retryError;
-          }
-        }
       } else {
-        const message = String(e);
+        const message =
+          error instanceof Error
+            ? error.message
+            : String(error);
 
         try {
           await retry(run, message);
@@ -118,17 +151,22 @@ for (;;) {
               `${id}: cannot retry ${run.run_id}; lease lost`
             );
           } else {
-            throw retryError;
+            console.error(
+              `${id}: retry failed for ${run.run_id}:`,
+              retryError instanceof Error
+                ? retryError.message
+                : retryError
+            );
           }
         }
       }
     } finally {
       clearInterval(beat);
     }
-  } catch (e) {
+  } catch (error) {
     console.error(
       `${id}:`,
-      e instanceof Error ? e.message : e
+      error instanceof Error ? error.message : error
     );
 
     await sleep(1000);

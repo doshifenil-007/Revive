@@ -1,21 +1,45 @@
 import "dotenv/config";
 import pg from "pg";
 
-console.log("LOADING DB FILE:", import.meta.url);
+const required = [
+  "DB_HOST",
+  "DB_PORT",
+  "DB_NAME",
+  "DB_USER",
+  "DB_PASSWORD",
+] as const;
+
+for (const key of required) {
+  if (!process.env[key]?.trim()) {
+    throw new Error(
+      `Missing required database configuration: ${key}`
+    );
+  }
+}
+
+const dbPort = Number(process.env.DB_PORT);
+
+if (
+  !Number.isInteger(dbPort) ||
+  dbPort < 1 ||
+  dbPort > 65535
+) {
+  throw new Error(
+    "Invalid database configuration: DB_PORT must be an integer between 1 and 65535"
+  );
+}
 
 export const pool = new pg.Pool({
-  host: process.env.DB_HOST || "127.0.0.1",
-  port: Number(process.env.DB_PORT || 5432),
-  database: process.env.DB_NAME || "revive",
-  user: process.env.DB_USER || "postgres",
-  password: process.env.DB_PASSWORD,
+  host: process.env.DB_HOST!,
+  port: dbPort,
+  database: process.env.DB_NAME!,
+  user: process.env.DB_USER!,
+  password: process.env.DB_PASSWORD!,
 });
 
-pool.on("error", (e) => console.error("db pool:", e.message));
-
-console.log("DB CONFIG:", {
-  host: process.env.DB_HOST || "127.0.0.1",
-  port: Number(process.env.DB_PORT || 5432),
-  database: process.env.DB_NAME || "revive",
-  user: process.env.DB_USER || "postgres",
+pool.on("error", (error) => {
+  console.error(
+    "Unexpected database pool error:",
+    error.message
+  );
 });

@@ -21,12 +21,14 @@ export class PermanentError extends Error {
     this.name = "PermanentError";
   }
 }
+
 export class TransientError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "TransientError";
   }
 }
+
 export class WorkflowSleeping extends Error {
   constructor() {
     super("Workflow is sleeping");
@@ -75,6 +77,48 @@ export type Workflow = (
   ctx: WorkflowContext,
   input: unknown
 ) => Promise<unknown>;
+
+// --------------------------------------------------
+// SIGNAL VALIDATION
+// --------------------------------------------------
+
+function validateSignalName(name: string): void {
+  if (
+    typeof name !== "string" ||
+    name.trim().length === 0 ||
+    name.length > 128
+  ) {
+    throw new PermanentError("Invalid signal name");
+  }
+}
+
+function validateSignalPayload(payload: unknown): void {
+  let serialized: string | undefined;
+
+  try {
+    serialized = JSON.stringify(payload);
+  } catch {
+    throw new PermanentError(
+      "Signal payload is not valid JSON data"
+    );
+  }
+
+  if (serialized === undefined) {
+    throw new PermanentError(
+      "Signal payload is not valid JSON data"
+    );
+  }
+
+  if (Buffer.byteLength(serialized, "utf8") > 64 * 1024) {
+    throw new PermanentError(
+      "Signal payload exceeds the 64 KB limit"
+    );
+  }
+}
+
+// --------------------------------------------------
+// WORKFLOW EXECUTION
+// --------------------------------------------------
 
 export async function execute(
   run: Run,
@@ -192,9 +236,12 @@ export async function execute(
       name: string,
       durationMs: number
     ): Promise<void> {
-      if (durationMs < 0) {
-        throw new Error(
-          "Sleep duration cannot be negative"
+      if (
+        !Number.isFinite(durationMs) ||
+        durationMs < 0
+      ) {
+        throw new PermanentError(
+          "Sleep duration must be a valid non-negative number"
         );
       }
 
@@ -247,12 +294,18 @@ export async function execute(
     async wait_for_signal<T = unknown>(
       name: string
     ): Promise<T> {
+      validateSignalName(name);
+
+      // Signals are persisted in history with the raw payload.
+      // Do not read received.payload.value or received.payload.payload.
       const received = receivedSignals.find(
         (event) => event.name === name
       );
 
       if (received) {
-        return received.payload.value as T;
+        validateSignalPayload(received.payload);
+
+        return received.payload as T;
       }
 
       const alreadyWaiting = waitingSignals.find(
@@ -310,7 +363,7 @@ export async function execute(
         `[REVIVE] Permanent failure in run ${run.run_id}: ${error.message}`
       );
 
-      // Compensate completed saga steps in reverse order.
+      // Compensate completed Saga steps in reverse order.
       for (const step of [...sagaSteps].reverse()) {
         if (completedCompensations.has(step.name)) {
           console.log(
@@ -332,12 +385,11 @@ export async function execute(
         seq++;
 
         console.log(
-          `[REVIVE] Compensating saga step: ${step.name}`
+          `[REVIVE] Compensating Saga step: ${step.name}`
         );
 
         // A failure here leaves the run retryable.
-        // CompensationCompleted is not written unless
-        // the compensation callback succeeds.
+        // CompensationCompleted is written only after success.
         await step.compensate(
           step.compensationKey,
           step.result

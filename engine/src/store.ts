@@ -1,3 +1,4 @@
+
 import { pool } from "./db.js";
 
 export interface Run {
@@ -312,9 +313,32 @@ export async function append(
 // Retry a failed attempt using durable exponential backoff and jitter.
 // If the retry budget is exhausted, permanently mark the run as dead.
 export async function retry(run: Run, error: string) {
-  const baseDelayMs = Number(process.env.RETRY_BASE_DELAY_MS ?? 1000);
-  const maxDelayMs = Number(process.env.RETRY_MAX_DELAY_MS ?? 30000);
-  const jitterRatio = Number(process.env.RETRY_JITTER_RATIO ?? 0.2);
+  const baseDelayMs = Number(
+    process.env.RETRY_BASE_DELAY_MS ?? 1000
+  );
+
+  const maxDelayMs = Number(
+    process.env.RETRY_MAX_DELAY_MS ?? 30000
+  );
+
+  const jitterRatio = Number(
+    process.env.RETRY_JITTER_RATIO ?? 0.2
+  );
+
+  if (
+    !Number.isFinite(baseDelayMs) ||
+    baseDelayMs < 1 ||
+    !Number.isFinite(maxDelayMs) ||
+    maxDelayMs < 1 ||
+    maxDelayMs < baseDelayMs ||
+    !Number.isFinite(jitterRatio) ||
+    jitterRatio < 0 ||
+    jitterRatio > 1
+  ) {
+    throw new Error(
+      "Invalid retry configuration: delays must be positive, max delay must be >= base delay, and jitter ratio must be between 0 and 1"
+    );
+  }
 
   const c = await pool.connect();
 
@@ -422,12 +446,13 @@ export async function pause(run: Run, error: string) {
          lease_expires_at = NULL
      WHERE run_id = $1
        AND lease_token = $2
-       AND status = 'running'`,
+       AND status = 'running'
+       AND lease_expires_at > now()`,
     [run.run_id, run.lease_token, JSON.stringify(error)]
   );
 
   if (result.rowCount === 0) {
-    throw new LeaseLostError("Cannot pause: lease lost");
+    throw new LeaseLostError("Cannot pause: lease lost or expired");
   }
 }
 
@@ -491,16 +516,58 @@ export async function waitForSignal(
   }
 }
 
+// --------------------------------------------------
+// SIGNAL DELIVERY
+// --------------------------------------------------
+
+function serializeSignalPayload(payload: unknown): string {
+  let serialized: string | undefined;
+
+  try {
+    serialized = JSON.stringify(payload);
+  } catch {
+    throw new Error("Signal payload must be valid JSON data");
+  }
+
+  if (serialized === undefined) {
+    throw new Error("Signal payload must be valid JSON data");
+  }
+
+  if (Buffer.byteLength(serialized, "utf8") > 64 * 1024) {
+    throw new Error("Signal payload exceeds the 64 KB limit");
+  }
+
+  return serialized;
+}
+
 export async function deliverSignal(
   runId: string,
   signalName: string,
   payload: unknown
 ) {
+  if (
+    typeof runId !== "string" ||
+    runId.trim().length === 0
+  ) {
+    throw new Error("Invalid run ID");
+  }
+
+  if (
+    typeof signalName !== "string" ||
+    signalName.trim().length === 0 ||
+    signalName.length > 128
+  ) {
+    throw new Error("Invalid signal name");
+  }
+
+  const serializedPayload = serializeSignalPayload(payload);
   const c = await pool.connect();
 
   try {
     await c.query("BEGIN");
 
+    // Lock the run so concurrent signal deliveries cannot
+    // both satisfy the waiting condition.
     const run = await c.query(
       `SELECT status, waiting_signal
        FROM engine.runs
@@ -513,47 +580,77 @@ export async function deliverSignal(
       throw new Error("Run not found");
     }
 
+    const current = run.rows[0];
+
     if (
-      run.rows[0].status !== "queued" ||
-      run.rows[0].waiting_signal !== signalName
+      current.status !== "queued" ||
+      current.waiting_signal !== signalName
     ) {
-      throw new Error("Run is not waiting for this signal");
+      throw new Error(
+        "Run is not waiting for this signal"
+      );
     }
 
+    // Store the actual payload, not a nested wrapper.
     await c.query(
       `INSERT INTO engine.signals
        (run_id, signal_name, payload)
        VALUES ($1, $2, $3::jsonb)`,
-      [runId, signalName, JSON.stringify(payload ?? null)]
+      [runId, signalName, serializedPayload]
     );
 
-    const { rows } = await c.query(
+    // Find the next durable history sequence.
+    const sequence = await c.query(
       `SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq
        FROM engine.history_events
        WHERE run_id = $1`,
       [runId]
     );
 
+    const nextSeq = Number(sequence.rows[0].next_seq);
+
+    // SignalReceived.payload is the actual signal data.
+    // Do not wrap it again as { payload: payload }.
     await c.query(
       `INSERT INTO engine.history_events
        (run_id, seq, type, name, payload)
        VALUES ($1, $2, 'SignalReceived', $3, $4::jsonb)`,
-      [runId, rows[0].next_seq, signalName, JSON.stringify({ payload })]
+      [
+        runId,
+        nextSeq,
+        signalName,
+        serializedPayload,
+      ]
     );
 
-    await c.query(
+    // Wake only the run that is still waiting for this signal.
+    const updated = await c.query(
       `UPDATE engine.runs
        SET waiting_signal = NULL,
-           status = 'queued'
+           status = 'queued',
+           wake_at = now()
        WHERE run_id = $1
+         AND status = 'queued'
          AND waiting_signal = $2`,
       [runId, signalName]
     );
 
+    if (updated.rowCount !== 1) {
+      throw new Error(
+        "Signal delivery failed because the run state changed"
+      );
+    }
+
     await c.query("COMMIT");
-  } catch (e) {
+
+    return {
+      delivered: true,
+      runId,
+      signalName,
+    };
+  } catch (error) {
     await c.query("ROLLBACK");
-    throw e;
+    throw error;
   } finally {
     c.release();
   }

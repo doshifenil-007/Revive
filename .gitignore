@@ -5,6 +5,11 @@
 !.env.example
 *.pem
 *.key
+# Environment secrets
+engine/.env
+.env
+.env.*
+!.env.example
 
 # Python
 .venv/

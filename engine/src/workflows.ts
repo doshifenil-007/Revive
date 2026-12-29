@@ -37,6 +37,43 @@ async function effect(key: string, action: string) {
   };
 }
 
+// --------------------------------------------------
+// DURABLE RETRY DEMO COUNTER
+// --------------------------------------------------
+
+/**
+ * Atomically increments and returns a persistent retry-demo counter.
+ *
+ * The counter is stored in engine.effects.action as a numeric string.
+ * The idempotency key is unique per workflow activity.
+ *
+ * Concurrent attempts cannot lose increments because PostgreSQL
+ * serializes the conflicting row update.
+ */
+async function incrementRetryDemoCounter(
+  counterKey: string
+): Promise<number> {
+  const result = await pool.query(
+    `INSERT INTO engine.effects (idempotency_key, action)
+     VALUES ($1, '1')
+     ON CONFLICT (idempotency_key)
+     DO UPDATE SET
+       action = (engine.effects.action::integer + 1)::text
+     RETURNING action`,
+    [counterKey]
+  );
+
+  const count = Number(result.rows[0]?.action);
+
+  if (!Number.isSafeInteger(count) || count < 1) {
+    throw new Error(
+      "Invalid durable retry-demo counter value"
+    );
+  }
+
+  return count;
+}
+
 export const workflows: Record<string, Workflow> = {
   async order(ctx, input) {
     const orderInput = input as { declineCard?: boolean };
@@ -167,46 +204,32 @@ export const workflows: Record<string, Workflow> = {
       failCount?: number;
     };
 
-    const failCount = Math.max(
-      0,
-      Math.floor(retryInput.failCount ?? 2)
-    );
+    const requestedFailCount = retryInput.failCount ?? 2;
+    const failCount = requestedFailCount;
 
+    if (
+  !Number.isInteger(failCount) ||
+  failCount < 0 ||
+  failCount > 5
+) {
+  throw new PermanentError(
+    "retry_demo failCount must be an integer between 0 and 5"
+  );
+}
     await ctx.run("retry_activity", async (key) => {
-      /*
-       * PASS 8:
-       * This counter is stored durably in PostgreSQL.
-       *
-       * Each workflow execution increments the counter.
-       * It intentionally throws TransientError until the
-       * configured number of failures has been reached.
-       *
-       * The counter is separate from the real effect key.
-       * The actual effect remains idempotent using `key`.
-       */
-
       const counterKey = `${key}:retry-demo-counter`;
 
-      const counter = await pool.query(
-        `INSERT INTO engine.effects (idempotency_key, action)
-         VALUES ($1, $2)
-         ON CONFLICT (idempotency_key)
-         DO UPDATE SET action = engine.effects.action
-         RETURNING idempotency_key`,
-        [counterKey, "retry_demo_counter"]
+      const attemptNumber =
+        await incrementRetryDemoCounter(counterKey);
+
+      console.log(
+        `[RETRY DEMO] Activity attempt ${attemptNumber}; configured failures=${failCount}`
       );
 
-      /*
-       * Note:
-       * This table's action column only stores text.
-       * The database row itself does not hold a numeric count.
-       * This demo uses the existence of the row as a durable
-       * failure marker, so it is not suitable for failCount > 1.
-       */
-
-      if (failCount > 0 && counter.rowCount === 1) {
+      // Fail exactly failCount times, then succeed.
+      if (attemptNumber <= failCount) {
         throw new TransientError(
-          "Temporary service unavailable"
+          `Temporary service unavailable (demo attempt ${attemptNumber}/${failCount})`
         );
       }
 
@@ -216,6 +239,7 @@ export const workflows: Record<string, Workflow> = {
     return {
       done: true,
       retryTest: true,
+      configuredFailures: failCount,
     };
   },
 };
